@@ -1,0 +1,32 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked --bin karaoke-mic
+      - name: Collect
+        shell: bash
+        run: |
+          cp "$(find target/release -maxdepth 1 -name karaoke-mic.exe)" .
+          sha256sum karaoke-mic.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karaoke-mic
+          path: karaoke-mic.exe
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" karaoke-mic.exe --title "Karaoke Mic ${GITHUB_REF_NAME#v}" --notes "Download karaoke-mic.exe and run it. See the README for TV and soundbar settings."
