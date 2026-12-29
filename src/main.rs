@@ -167,7 +167,7 @@ fn verdict(ms: f64) -> &'static str {
     match ms {
         m if m < 30.0 => "Very good for karaoke.",
         m if m < 50.0 => "Usable, a slight echo.",
-        m if m < 80.0 => "Clearly late. Try the TV and soundbar settings below.",
+        m if m < 80.0 => "Clearly late. Try the TV and soundbar settings in the guide.",
         _ => "Too late to sing comfortably. The TV or soundbar needs changing, see the guide.",
     }
 }
@@ -191,7 +191,7 @@ fn update(h: HWND) {
                     a.test_until = None;
                     a.measured = match t.result() {
                         Some(ms) => format!(
-                            "Measured from soundbar to microphone and back out: {ms:.0} ms. {}\n\
+                            "Total delay of your voice: {ms:.0} ms. {}\n\
                              The PC's part is about {:.0} ms, the TV and soundbar about {:.0} ms.",
                             verdict(ms),
                             s.pc_delay_ms.min(ms),
@@ -266,7 +266,7 @@ unsafe fn build(h: HWND) {
     add(w!("COMBOBOX"), w!(""), list, MIC, [110, 16, 394, 300]);
     add(w!("STATIC"), w!("TV / speakers"), 0, 0, [16, 56, 90, 22]);
     add(w!("COMBOBOX"), w!(""), list, OUT, [110, 52, 394, 300]);
-    add(w!("BUTTON"), w!("Fastest microphone mode (may block it in other programs)"),
+    add(w!("BUTTON"), w!("Fastest microphone mode (may reserve the microphone)"),
         tab | BS_AUTOCHECKBOX as u32, EXCLUSIVE, [110, 86, 394, 24]);
     add(w!("STATIC"), w!("Volume"), 0, 0, [16, 126, 90, 22]);
     add(w!("msctls_trackbar32"), w!("Volume"), tab | TBS_NOTICKS, VOLUME, [104, 120, 340, 30]);
