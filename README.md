@@ -11,10 +11,13 @@ Windows may show a blue "Windows protected your PC" box because the program is n
 1. Turn on the TV and soundbar. Check that music from the PC plays through them.
 2. Plug in the microphone and open `karaoke-mic.exe`.
 3. Choose the microphone and the TV, then press **Start**.
-4. Raise the volume slowly. If it starts to howl, turn it down and move the microphone away from the soundbar.
+4. Raise **Mic volume** slowly. If it starts to howl, turn it down and move the microphone away from the soundbar.
+   **Total volume** is the Windows volume of the chosen output. It changes the music and the microphone together.
 5. Press **Measure delay** and hold the microphone near the soundbar. You will hear seven chirps. The result is the real delay of your voice, with the TV and soundbar included.
 
 Close Windows' own "Listen to this device" if you turned it on earlier. Otherwise you hear the voice twice.
+
+**Treble** changes the voice, and also the music in fast mode. **Bass** changes only the music in fast mode. If the speaker sounds strained, lower the bass first.
 
 ## What the result means
 
@@ -41,11 +44,21 @@ Change one thing at a time and measure again.
 
 If it is still too late, use a microphone with a small mixer or active speaker of its own. The voice then does not pass through the PC or TV at all.
 
+## Fast mode
+
+Many sound drivers only allow 10 ms blocks while programs share an output. In fast mode the app takes the output for itself and uses blocks of about 3 ms, if the driver allows it. Music then has to pass through the app:
+
+1. In Windows, set the sound output to a **different** device than the one you listen to, such as a virtual cable or a muted TV.
+2. In the app, choose your speakers as **TV / speakers**, and that other device under **Music from**.
+3. Press **Start**. Music is heard only while the app is running, at half level to leave room for the voice.
+
+The music is delayed slightly, which does not matter because you sing to what you hear. If the PC cannot keep up, the app lengthens the blocks by itself. If the output cannot be reserved, it uses the normal mode.
+
 ## Problems
 
 - **Windows blocks the microphone:** Settings > Privacy & security > Microphone > allow desktop apps.
 - **Another program needs the microphone too**, for example for scoring: untick *Fastest microphone mode*.
-- **No sound:** the TV and music must use the same output, and the volume must be above "off".
+- **No sound:** the TV and music must use the same output, and **Mic volume** must be above "off" and **Total volume** above 0 %.
 - **Dropouts keep rising:** close heavy programs. The app adds a millisecond of buffer after each one until the sound is steady.
 
 ## Build

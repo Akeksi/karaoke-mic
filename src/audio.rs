@@ -1,21 +1,32 @@
-//! WASAPI: the microphone in, the shared output of the TV out. Music from other programs
-//! keeps playing on the same output because it is never opened exclusively.
+//! WASAPI: the microphone in, the TV or speakers out.
+//!
+//! Normally the output is shared, and music from other programs keeps playing on it. When a music
+//! source is chosen, the output is opened exclusively, which allows much shorter blocks on drivers
+//! whose shared mode only does 10 ms. Other programs then play to the music source, a different
+//! output, and that sound is picked up there and mixed in here.
 
-use crate::dsp::{soft_limit, Reader, Ring};
+use crate::dsp::{soft_limit, DeepBass, Limiter, Reader, Ring, Tone, MUSIC, VOICE};
 use crate::latency::Test;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Interface, Result, GUID, HSTRING, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
 
 const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
+/// Leaves room for the voice on top of loud music, so the limiter does not distort the music.
+const MUSIC_GAIN: f32 = 0.5;
+const MUSIC_CEILING: f32 = 0.7;
+const SHORTEST_HNS: i64 = 30_000; // 3 ms
+const LONGEST_HNS: i64 = 100_000;
 
 #[derive(Clone, Debug)]
 pub struct Device {
@@ -63,6 +74,19 @@ pub fn devices(capture: bool) -> Result<Vec<Device>> {
     }
 }
 
+/// The Windows volume of an output, 0..1. It applies to everything the output plays, also in
+/// exclusive mode when the device has a volume control of its own.
+pub fn output_volume(id: &str) -> Result<f32> {
+    unsafe { open_device(id)?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?.GetMasterVolumeLevelScalar() }
+}
+
+pub fn set_output_volume(id: &str, volume: f32) -> Result<()> {
+    unsafe {
+        let v: IAudioEndpointVolume = open_device(id)?.Activate(CLSCTX_ALL, None)?;
+        v.SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MicMode {
     /// Other programs can use the microphone at the same time.
@@ -72,23 +96,32 @@ pub enum MicMode {
     Exclusive,
 }
 
-/// Everything the window and the two audio threads share.
+/// Everything the window and the audio threads share.
 pub struct Shared {
     stop: AtomicBool,
-    ring: Ring,
+    ring: Ring<1>,
+    music: Ring<2>,
+    music_rate: AtomicU32, // 0 while no music source is running
+    music_generation: AtomicU32,
+    music_peak: AtomicU32,
     in_rate: AtomicU32, // 0 while the microphone is not running
     generation: AtomicU32,
     out_rate: AtomicU32,
     in_period_us: AtomicU32,
     pc_delay_us: AtomicU32,
     exclusive_now: AtomicBool,
+    out_period_us: AtomicU32,
+    out_exclusive: AtomicBool,
     pub gain: AtomicU32,
     pub muted: AtomicBool,
+    /// In dB. The bass applies to the music only: on the voice it would boom and howl.
+    pub bass: AtomicI32,
+    pub treble: AtomicI32,
     peak: AtomicU32,
     dropouts: AtomicU32,
     blocks: AtomicU64,
     test: Mutex<Option<Box<Test>>>,
-    errors: Mutex<[Option<String>; 2]>,
+    errors: Mutex<[Option<String>; 3]>,
 }
 
 pub struct Status {
@@ -97,6 +130,8 @@ pub struct Status {
     pub pc_delay_ms: f64,
     pub mic_period_ms: f64,
     pub exclusive: bool,
+    pub out_period_ms: f64,
+    pub out_exclusive: bool,
     pub dropouts: u32,
     pub blocks: u64,
 }
@@ -107,27 +142,37 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(mic: String, out: String, mode: MicMode, gain: f32, muted: bool) -> Self {
+    /// With `music`, the output is opened exclusively and the sound of that other output is mixed in.
+    pub fn start(mic: String, out: String, music: Option<String>, mode: MicMode, gain: f32, muted: bool) -> Self {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             ring: Ring::new(1 << 16),
+            music: Ring::new(1 << 16),
+            music_rate: AtomicU32::new(0),
+            music_generation: AtomicU32::new(0),
+            music_peak: AtomicU32::new(0),
             in_rate: AtomicU32::new(0),
             generation: AtomicU32::new(0),
             out_rate: AtomicU32::new(0),
             in_period_us: AtomicU32::new(0),
             pc_delay_us: AtomicU32::new(0),
             exclusive_now: AtomicBool::new(false),
+            out_period_us: AtomicU32::new(0),
+            out_exclusive: AtomicBool::new(false),
             gain: AtomicU32::new(gain.to_bits()),
             muted: AtomicBool::new(muted),
+            bass: AtomicI32::new(0),
+            treble: AtomicI32::new(0),
             peak: AtomicU32::new(0),
             dropouts: AtomicU32::new(0),
             blocks: AtomicU64::new(0),
             test: Mutex::new(None),
-            errors: Mutex::new([None, None]),
+            errors: Mutex::new([None, None, None]),
         });
         let (a, b) = (shared.clone(), shared.clone());
         let mut mode = mode;
-        let threads = vec![
+        let mut fast = music.is_some().then_some(SHORTEST_HNS);
+        let mut threads = vec![
             std::thread::spawn(move || {
                 supervise(&a, 0, "Microphone", || {
                     let r = capture(&a, &mic, mode);
@@ -140,12 +185,25 @@ impl Engine {
             }),
             std::thread::spawn(move || {
                 supervise(&b, 1, "Output", || {
-                    let r = render(&b, &out);
+                    let r = render(&b, &out, &mut fast);
                     b.out_rate.store(0, Release);
+                    if r.is_err() && b.out_exclusive.swap(false, Relaxed) {
+                        fast = None; // it opened but did not play: use the normal mode
+                    }
                     r
                 })
             }),
         ];
+        if let Some(music) = music {
+            let c = shared.clone();
+            threads.push(std::thread::spawn(move || {
+                supervise(&c, 2, "Music", || {
+                    let r = pick_up(&c, &music);
+                    c.music_rate.store(0, Release);
+                    r
+                })
+            }));
+        }
         Self { shared, threads }
     }
 
@@ -153,11 +211,13 @@ impl Engine {
         let s = &self.shared;
         let e = s.errors.lock().unwrap();
         Status {
-            error: e[0].clone().or_else(|| e[1].clone()),
+            error: e.iter().flatten().next().cloned(),
             running: s.in_rate.load(Acquire) > 0 && s.out_rate.load(Acquire) > 0,
             pc_delay_ms: f64::from(s.pc_delay_us.load(Relaxed)) / 1000.0,
             mic_period_ms: f64::from(s.in_period_us.load(Relaxed)) / 1000.0,
             exclusive: s.exclusive_now.load(Relaxed),
+            out_period_ms: f64::from(s.out_period_us.load(Relaxed)) / 1000.0,
+            out_exclusive: s.out_exclusive.load(Relaxed),
             dropouts: s.dropouts.load(Relaxed),
             blocks: s.blocks.load(Relaxed),
         }
@@ -166,6 +226,11 @@ impl Engine {
     /// Highest microphone level since the last call, 0..1.
     pub fn take_peak(&self) -> f32 {
         f32::from_bits(self.shared.peak.swap(0, Relaxed))
+    }
+
+    /// Highest level of the picked-up music since the last call, 0..1.
+    pub fn take_music_peak(&self) -> f32 {
+        f32::from_bits(self.shared.music_peak.swap(0, Relaxed))
     }
 
     pub fn start_test(&self) -> bool {
@@ -275,6 +340,18 @@ impl Sample {
                 v as f32 / 2147483648.0
             }
             Sample::I32 => (p as *const i32).read_unaligned() as f32 / 2147483648.0,
+        }
+    }
+    unsafe fn put(self, p: *mut u8, x: f32) {
+        // float to integer casts saturate, so a full-scale sample cannot wrap around
+        match self {
+            Sample::F32 => (p as *mut f32).write_unaligned(x),
+            Sample::I16 => (p as *mut i16).write_unaligned((x * 32767.0).round() as i16),
+            Sample::I24 => {
+                let v = ((f64::from(x) * 8388607.0) as i32).to_le_bytes();
+                std::ptr::copy_nonoverlapping(v.as_ptr(), p, 3);
+            }
+            Sample::I32 => (p as *mut i32).write_unaligned((f64::from(x) * 2147483647.0) as i32),
         }
     }
 }
@@ -413,8 +490,14 @@ unsafe fn try_shared(dev: &IMMDevice, raw: bool, low: bool) -> Result<Stream> {
     Stream::finish(client.cast()?, format, period)
 }
 
-/// Exclusive mode reaches about 3 ms on microphones whose shared mode only does 10 ms.
-unsafe fn open_exclusive(dev: &IMMDevice) -> Result<Stream> {
+const MIC_FORMATS: [(Sample, u16); 5] =
+    [(Sample::I16, 16), (Sample::I24, 24), (Sample::I32, 24), (Sample::I32, 32), (Sample::F32, 32)];
+/// Music deserves the finer formats first.
+const OUT_FORMATS: [(Sample, u16); 5] =
+    [(Sample::I32, 24), (Sample::I24, 24), (Sample::I32, 32), (Sample::F32, 32), (Sample::I16, 16)];
+
+/// Exclusive mode reaches about 3 ms on devices whose shared mode only does 10 ms.
+unsafe fn open_exclusive(dev: &IMMDevice, formats: &[(Sample, u16)], shortest: i64) -> Result<Stream> {
     let probe: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mix = MixFormat(probe.GetMixFormat()?);
     let m = parse(mix.0).ok_or_else(|| err("unknown sound format"))?;
@@ -424,16 +507,14 @@ unsafe fn open_exclusive(dev: &IMMDevice) -> Result<Stream> {
     rates.dedup();
     for rate in rates {
         for channels in [m.channels, 1, 2] {
-            for (sample, valid) in
-                [(Sample::I16, 16), (Sample::I24, 24), (Sample::I32, 24), (Sample::I32, 32), (Sample::F32, 32)]
-            {
+            for &(sample, valid) in formats {
                 let format = Format { rate, channels, sample };
                 let wave = extensible(format, valid);
                 let p = &wave as *const _ as *const WAVEFORMATEX;
                 if probe.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, p, None).is_err() {
                     continue;
                 }
-                let mut hns = min.max(30_000);
+                let mut hns = min.max(shortest);
                 for _ in 0..2 {
                     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
                     match client.Initialize(
@@ -469,7 +550,7 @@ fn capture(s: &Shared, id: &str, mode: MicMode) -> Result<()> {
         let mut opened = None;
         if mode != MicMode::Shared && slow {
             shared = None; // the device must be free
-            opened = open_exclusive(&dev).ok();
+            opened = open_exclusive(&dev, &MIC_FORMATS, SHORTEST_HNS).ok();
         }
         let exclusive = opened.is_some();
         s.exclusive_now.store(exclusive, Relaxed);
@@ -512,7 +593,7 @@ fn capture(s: &Shared, id: &str, mode: MicMode) -> Result<()> {
                         x /= f.channels as f32;
                     }
                     peak = peak.max(x.abs());
-                    s.ring.push(x);
+                    s.ring.push([x]);
                 }
                 reader.ReleaseBuffer(frames)?;
                 if peak > f32::from_bits(s.peak.load(Relaxed)) {
@@ -531,16 +612,83 @@ fn capture(s: &Shared, id: &str, mode: MicMode) -> Result<()> {
     }
 }
 
-fn render(s: &Shared, id: &str) -> Result<()> {
+/// Picks up what other programs play on the output `id`.
+fn pick_up(s: &Shared, id: &str) -> Result<()> {
     unsafe {
-        let st = open_shared(&open_device(id)?)?;
-        let f = st.format;
-        if f.sample != Sample::F32 {
-            return Err(err("unexpected output format"));
+        let dev = open_device(id)?;
+        // Windows sends nothing while the output is idle. Silence of our own keeps it going, and
+        // its events tell when there is something to fetch.
+        let idle = try_shared(&dev, false, false)?;
+        let silence: IAudioRenderClient = idle.client.GetService()?;
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+        let mix = MixFormat(client.GetMixFormat()?);
+        let f = parse(mix.0).ok_or_else(|| err("unknown sound format"))?;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000, 0, mix.0, None)?;
+        let reader: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        idle.client.Start()?;
+        let mut heard = Instant::now();
+        let mut announced = false;
+        while !s.stop.load(Acquire) {
+            idle.event.wait(20);
+            let free = idle.buffer - idle.client.GetCurrentPadding()? as usize;
+            if free > 0 {
+                silence.GetBuffer(free as u32)?;
+                silence.ReleaseBuffer(free as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+            }
+            loop {
+                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                reader.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                if frames == 0 {
+                    break;
+                }
+                heard = Instant::now();
+                if !announced {
+                    announced = true;
+                    s.music_generation.fetch_add(1, Release);
+                    s.music_rate.store(f.rate, Release);
+                    s.errors.lock().unwrap()[2] = None;
+                }
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                let mut peak = 0.0f32;
+                for i in 0..frames as usize {
+                    let at = |c: usize| f.sample.get(data.add((i * f.channels + c) * f.sample.bytes()));
+                    let x = if silent { [0.0; 2] } else { [at(0), at(1.min(f.channels - 1))] };
+                    peak = peak.max(x[0].abs()).max(x[1].abs());
+                    s.music.push(x);
+                }
+                reader.ReleaseBuffer(frames)?;
+                if peak > f32::from_bits(s.music_peak.load(Relaxed)) {
+                    s.music_peak.store(peak.to_bits(), Relaxed);
+                }
+            }
+            if heard.elapsed() > Duration::from_secs(2) {
+                return Err(err("this output is not running, choose another one"));
+            }
         }
+        let _ = client.Stop();
+        let _ = idle.client.Stop();
+        Ok(())
+    }
+}
+
+/// `fast` is the block length to try in exclusive mode, or None for shared mode. It grows when
+/// this PC cannot keep up.
+fn render(s: &Shared, id: &str, fast: &mut Option<i64>) -> Result<()> {
+    unsafe {
+        let dev = open_device(id)?;
+        let opened = fast.and_then(|hns| open_exclusive(&dev, &OUT_FORMATS, hns).ok());
+        let exclusive = opened.is_some();
+        s.out_exclusive.store(exclusive, Relaxed);
+        let st = match opened {
+            Some(x) => x,
+            None => open_shared(&dev)?,
+        };
+        let f = st.format;
         let writer: IAudioRenderClient = st.client.GetService()?;
         let rate = f64::from(f.rate);
         let period_s = st.period as f64 / rate;
+        s.out_period_us.store((period_s * 1e6) as u32, Relaxed);
         // One period waiting is enough when the thread wakes on time. Late wake-ups raise it to two.
         let mut queue = st.period.min(st.buffer);
         writer.GetBuffer(queue as u32)?;
@@ -549,9 +697,17 @@ fn render(s: &Shared, id: &str) -> Result<()> {
         s.out_rate.store(f.rate, Release);
         s.errors.lock().unwrap()[1] = None;
 
-        let mut reader: Option<Reader> = None;
+        let mut reader: Option<Reader<1>> = None;
         let mut generation = 0;
-        let mut mono = vec![0.0f32; st.buffer];
+        let mut mono = vec![[0.0f32]; st.buffer];
+        let mut music_reader: Option<Reader<2>> = None;
+        let mut music_generation = 0;
+        let mut music = vec![[0.0f32; 2]; st.buffer];
+        let mut music_tone = Tone::<2>::new(f.rate, 65.0, false);
+        let mut deep_bass = DeepBass::new(f.rate);
+        let mut music_limiter = Limiter::new(f.rate, MUSIC_CEILING);
+        let mut voice_tone = Tone::<1>::new(f.rate, 80.0, true);
+        let (mut trouble, mut trouble_since) = (0, Instant::now());
         let mut gain = 0.0f32;
         let (mut last, mut late, mut lost) = (Instant::now(), 0u32, 0u32);
         while !s.stop.load(Acquire) {
@@ -565,13 +721,33 @@ fn render(s: &Shared, id: &str) -> Result<()> {
             let gap = last.elapsed().as_secs_f64();
             last = Instant::now();
             let blocks = s.blocks.fetch_add(1, Relaxed);
-            let waiting = st.client.GetCurrentPadding()? as usize;
-            if blocks > 50 && waiting == 0 && gap > 1.7 * period_s {
-                late += 1;
-                if late >= 3 {
-                    queue = (2 * st.period).min(st.buffer);
+            let waiting = if exclusive {
+                // Two buffers take turns, and each event asks for one whole buffer.
+                if blocks > 50 && gap > 2.0 * period_s {
+                    late += 1;
+                    if trouble_since.elapsed() > Duration::from_secs(10) {
+                        (trouble, trouble_since) = (0, Instant::now());
+                    }
+                    trouble += 1;
+                    if trouble >= 5 {
+                        if let Some(hns) = fast.as_mut().filter(|h| **h < LONGEST_HNS) {
+                            *hns += 20_000;
+                            let _ = st.client.Stop();
+                            return Ok(()); // opened again with longer blocks
+                        }
+                    }
                 }
-            }
+                0
+            } else {
+                let waiting = st.client.GetCurrentPadding()? as usize;
+                if blocks > 50 && waiting == 0 && gap > 1.7 * period_s {
+                    late += 1;
+                    if late >= 3 {
+                        queue = (2 * st.period).min(st.buffer);
+                    }
+                }
+                waiting
+            };
             let n = queue.saturating_sub(waiting);
             if n == 0 {
                 continue;
@@ -583,7 +759,7 @@ fn render(s: &Shared, id: &str) -> Result<()> {
                 reader = None;
             } else if reader.is_none() || g != generation {
                 lost += reader.as_ref().map_or(0, |r| r.dropouts);
-                reader = Some(Reader::new(in_rate, f.rate));
+                reader = Some(Reader::new(in_rate, f.rate, VOICE));
                 generation = g;
             }
             let mono = &mut mono[..n];
@@ -594,7 +770,29 @@ fn render(s: &Shared, id: &str) -> Result<()> {
                     s.pc_delay_us.store(us as u32 + s.in_period_us.load(Relaxed), Relaxed);
                     s.dropouts.store(lost + late + r.dropouts, Relaxed);
                 }
-                None => mono.fill(0.0),
+                None => mono.fill([0.0]),
+            }
+
+            let music_rate = s.music_rate.load(Acquire);
+            let g = s.music_generation.load(Acquire);
+            if music_rate == 0 {
+                music_reader = None;
+            } else if music_reader.is_none() || g != music_generation {
+                music_reader = Some(Reader::new(music_rate, f.rate, MUSIC));
+                music_generation = g;
+            }
+            let music = &mut music[..n];
+            match music_reader.as_mut() {
+                Some(r) => r.read(&s.music, music),
+                None => music.fill([0.0; 2]),
+            }
+            let (bass, treble) = (s.bass.load(Relaxed), s.treble.load(Relaxed));
+            music_tone.set(bass, treble);
+            deep_bass.set(bass);
+            voice_tone.set(0, treble);
+            for m in music.iter_mut() {
+                let deep = deep_bass.run(*m);
+                *m = music_limiter.run(music_tone.run(*m).map(|x| (x + deep) * MUSIC_GAIN));
             }
 
             // During a delay test the microphone is recorded, not played: no echo loop.
@@ -602,7 +800,8 @@ fn render(s: &Shared, id: &str) -> Result<()> {
             if let Ok(mut slot) = s.test.try_lock() {
                 if let Some(t) = slot.as_mut().filter(|t| !t.done()) {
                     testing = true;
-                    for x in mono.iter_mut() {
+                    music.fill([0.0; 2]);
+                    for [x] in mono.iter_mut() {
                         let i = t.heard.len();
                         if i < t.play.len() {
                             t.heard.push(*x);
@@ -616,16 +815,17 @@ fn render(s: &Shared, id: &str) -> Result<()> {
             }
 
             let want = if s.muted.load(Relaxed) { 0.0 } else { f32::from_bits(s.gain.load(Relaxed)) };
-            let p = writer.GetBuffer(n as u32)? as *mut f32;
-            for (i, x) in mono.iter().enumerate() {
-                let y = if testing {
+            let p = writer.GetBuffer(n as u32)?;
+            for (i, ([x], m)) in mono.iter().zip(music.iter()).enumerate() {
+                let voice = if testing {
                     *x
                 } else {
                     gain += (want - gain) * 0.005;
-                    soft_limit(x * gain)
+                    voice_tone.run([*x])[0] * gain
                 };
                 for c in 0..f.channels {
-                    *p.add(i * f.channels + c) = if c < 2 { y } else { 0.0 };
+                    let y = if c < 2 { soft_limit(voice + m[c]) } else { 0.0 };
+                    f.sample.put(p.add((i * f.channels + c) * f.sample.bytes()), y);
                 }
             }
             writer.ReleaseBuffer(n as u32, 0)?;

@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 //! The window: choose microphone and output, start, set the volume, measure the delay.
 
-use karaoke_mic::audio::{com_init, devices, Device, Engine, MicMode};
+use karaoke_mic::audio::{com_init, devices, output_volume, set_output_volume, Device, Engine, MicMode};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -13,7 +13,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MIC: i32 = 101;
@@ -27,9 +27,22 @@ const METER: i32 = 108;
 const STATUS: i32 = 109;
 const EXCLUSIVE: i32 = 110;
 const VOLUME_TEXT: i32 = 111;
+const MUSIC: i32 = 112;
+const TOTAL: i32 = 113;
+const TOTAL_TEXT: i32 = 114;
+const BASS: i32 = 115;
+const BASS_TEXT: i32 = 116;
+const TREBLE: i32 = 117;
+const TREBLE_TEXT: i32 = 118;
 
 const VOL_MIN: i32 = -40; // the lowest position is silence
 const VOL_MAX: i32 = 20;
+const TONE_MIN: i32 = -12;
+const BASS_MAX: i32 = 18;
+const TREBLE_MAX: i32 = 12;
+// Small speakers are thin and sharp, so this is a better start than none at all.
+const BASS_START: i32 = 6;
+const TREBLE_START: i32 = -4;
 
 #[derive(Default)]
 struct App {
@@ -39,6 +52,8 @@ struct App {
     muted: bool,
     test_until: Option<Instant>,
     measured: String,
+    hint: String,
+    ticks: u32,
 }
 
 thread_local!(static APP: RefCell<App> = RefCell::default());
@@ -72,7 +87,8 @@ fn settings_path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("karaoke-mic").join("settings.txt"))
 }
 
-/// Lines: microphone id, output id, volume in dB, exclusive (0/1).
+/// Lines: microphone id, output id, volume in dB, exclusive (0/1), music source id or empty,
+/// bass and treble in dB.
 fn load_settings() -> Vec<String> {
     settings_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -82,7 +98,8 @@ fn load_settings() -> Vec<String> {
 
 fn save_settings(h: HWND) {
     let (Some(path), Some((mic, out))) = (settings_path(), APP.with_borrow(|a| selected(h, a))) else { return };
-    let text = format!("{mic}\n{out}\n{}\n{}\n", volume_db(h), u8::from(exclusive(h)));
+    let music = APP.with_borrow(|a| music_source(h, a)).map(|d| d.id).unwrap_or_default();
+    let text = format!("{mic}\n{out}\n{}\n{}\n{music}\n{}\n{}\n", volume_db(h), u8::from(exclusive(h)), slider(h, BASS), slider(h, TREBLE));
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -94,8 +111,52 @@ fn selected(h: HWND, a: &App) -> Option<(String, String)> {
     Some((pick(MIC, &a.mics)?, pick(OUT, &a.outs)?))
 }
 
+/// The output to pick music up from, or None in the normal mode, which is the first choice.
+fn music_source(h: HWND, a: &App) -> Option<Device> {
+    let i = send(h, MUSIC, CB_GETCURSEL, 0, 0);
+    a.outs.get(usize::try_from(i - 1).ok()?).cloned()
+}
+
+fn slider(h: HWND, id: i32) -> i32 {
+    send(h, id, WM_USER, 0, 0) as i32 // TBM_GETPOS
+}
+
 fn volume_db(h: HWND) -> i32 {
-    send(h, VOLUME, WM_USER, 0, 0) as i32 // TBM_GETPOS
+    slider(h, VOLUME)
+}
+
+/// Passes the sliders on to the running sound.
+fn apply(h: HWND, e: &Engine) {
+    e.shared.gain.store(gain(h).to_bits(), Relaxed);
+    e.shared.bass.store(slider(h, BASS), Relaxed);
+    e.shared.treble.store(slider(h, TREBLE), Relaxed);
+}
+
+fn chosen_output(h: HWND) -> Option<String> {
+    APP.with_borrow(|a| Some(a.outs.get(send(h, OUT, CB_GETCURSEL, 0, 0) as usize)?.id.clone()))
+}
+
+/// Shows the volume Windows has for the chosen output. It can also be changed elsewhere.
+fn show_total(h: HWND) {
+    let slider = item(h, TOTAL);
+    if unsafe { GetCapture() } == slider {
+        return; // do not fight the mouse
+    }
+    let volume = chosen_output(h).and_then(|id| output_volume(&id).ok());
+    enable(h, TOTAL, volume.is_some());
+    let percent = volume.map(|v| (v * 100.0).round() as i32);
+    if let Some(p) = percent {
+        send(h, TOTAL, WM_USER + 5, 1, p as isize); // TBM_SETPOS
+    }
+    set_text(h, TOTAL_TEXT, &percent.map_or("-".into(), |p| format!("{p} %")));
+}
+
+fn set_total(h: HWND) {
+    let percent = slider(h, TOTAL);
+    if let Some(id) = chosen_output(h) {
+        let _ = set_output_volume(&id, percent as f32 / 100.0);
+    }
+    set_text(h, TOTAL_TEXT, &format!("{percent} %"));
 }
 
 fn gain(h: HWND) -> f32 {
@@ -121,11 +182,24 @@ fn fill(h: HWND, id: i32, list: &[Device], want: &str) {
     send(h, id, CB_SETCURSEL, i, 0);
 }
 
-fn refresh(h: HWND, want: Option<(String, String)>) {
+fn fill_music(h: HWND, outs: &[Device], want: &str) {
+    send(h, MUSIC, CB_RESETCONTENT, 0, 0);
+    send(h, MUSIC, CB_ADDSTRING, 0, w!("The same output (normal mode)").as_ptr() as isize);
+    for d in outs {
+        let text = HSTRING::from(format!("Fast mode, from {}", d.name));
+        send(h, MUSIC, CB_ADDSTRING, 0, text.as_ptr() as isize);
+    }
+    let i = outs.iter().position(|d| d.id == want).map_or(0, |i| i + 1);
+    send(h, MUSIC, CB_SETCURSEL, i, 0);
+}
+
+fn refresh(h: HWND, want: Option<(String, String)>, music: Option<String>) {
+    let music = music.or_else(|| APP.with_borrow(|a| music_source(h, a)).map(|d| d.id)).unwrap_or_default();
     let want = want.or_else(|| APP.with_borrow(|a| selected(h, a))).unwrap_or_default();
     let (mics, outs) = (devices(true).unwrap_or_default(), devices(false).unwrap_or_default());
     fill(h, MIC, &mics, &want.0);
     fill(h, OUT, &outs, &want.1);
+    fill_music(h, &outs, &music);
     APP.with_borrow_mut(|a| {
         a.mics = mics;
         a.outs = outs;
@@ -138,6 +212,7 @@ fn start_stop(h: HWND) {
     let old = APP.with_borrow_mut(|a| {
         a.test_until = None;
         a.measured.clear();
+        a.hint.clear();
         a.engine.take()
     });
     if old.is_none() {
@@ -145,7 +220,21 @@ fn start_stop(h: HWND) {
         let g = gain(h);
         APP.with_borrow_mut(|a| {
             if let Some((mic, out)) = selected(h, a) {
-                a.engine = Some(Engine::start(mic, out, mode, g, a.muted));
+                let music = music_source(h, a);
+                if music.as_ref().is_some_and(|m| m.id == out) {
+                    a.hint = "In fast mode, music must come from a different output than the one you listen to.".into();
+                    return;
+                }
+                // Devices may have changed places since the list was made, so ask Windows again.
+                if let Some(m) = &music {
+                    let now = devices(false).unwrap_or_default();
+                    if !now.iter().any(|d| d.is_default && d.id == m.id) {
+                        a.hint = format!("To hear music, set Windows' sound output to {}.", m.name);
+                    }
+                }
+                let e = Engine::start(mic, out, music.map(|m| m.id), mode, g, a.muted);
+                apply(h, &e);
+                a.engine = Some(e);
             }
         });
     }
@@ -179,6 +268,7 @@ fn update(h: HWND) {
         let text = match &a.engine {
             None if a.mics.is_empty() => "No microphone found. Plug one in and press Refresh.".to_string(),
             None if a.outs.is_empty() => "No sound output found. Turn the TV on and press Refresh.".to_string(),
+            None if !a.hint.is_empty() => a.hint.clone(),
             None => "Choose the microphone and the TV, then press Start.\n\
                      Start with a low volume and keep the microphone away from the soundbar."
                 .to_string(),
@@ -214,14 +304,18 @@ fn update(h: HWND) {
                     "Measuring: seven chirps. Hold the microphone near the soundbar and stay quiet...".into()
                 } else {
                     let first = format!(
-                        "{}  PC delay about {:.0} ms. Microphone {:.1} ms blocks{}. Dropouts: {}.",
+                        "{}  PC delay about {:.0} ms. Blocks: microphone {:.1} ms{}, output {:.1} ms{}. Dropouts: {}.",
                         if a.muted { "MUTED." } else { "Microphone is live." },
                         s.pc_delay_ms,
                         s.mic_period_ms,
                         if s.exclusive { " (exclusive)" } else { "" },
+                        s.out_period_ms,
+                        if s.out_exclusive { " (exclusive)" } else { "" },
                         s.dropouts
                     );
-                    if a.measured.is_empty() {
+                    if a.measured.is_empty() && !a.hint.is_empty() {
+                        format!("{first}\n{}", a.hint)
+                    } else if a.measured.is_empty() {
                         first + "\nMeasure delay shows the real total, with the TV and soundbar."
                     } else {
                         format!("{first}\n{}", a.measured)
@@ -237,7 +331,10 @@ fn update(h: HWND) {
         set_text(h, MUTE, if a.muted { "Unmute" } else { "Mute" });
         let db = volume_db(h);
         set_text(h, VOLUME_TEXT, &if db <= VOL_MIN { "off".into() } else { format!("{db:+} dB") });
-        for id in [MIC, OUT, REFRESH, EXCLUSIVE] {
+        for (id, text) in [(BASS, BASS_TEXT), (TREBLE, TREBLE_TEXT)] {
+            set_text(h, text, &format!("{:+} dB", slider(h, id)));
+        }
+        for id in [MIC, OUT, MUSIC, REFRESH, EXCLUSIVE] {
             enable(h, id, !on);
         }
         enable(h, START, on || (!a.mics.is_empty() && !a.outs.is_empty()));
@@ -266,18 +363,29 @@ unsafe fn build(h: HWND) {
     add(w!("COMBOBOX"), w!(""), list, MIC, [110, 16, 394, 300]);
     add(w!("STATIC"), w!("TV / speakers"), 0, 0, [16, 56, 90, 22]);
     add(w!("COMBOBOX"), w!(""), list, OUT, [110, 52, 394, 300]);
+    add(w!("STATIC"), w!("Music from"), 0, 0, [16, 92, 90, 22]);
+    add(w!("COMBOBOX"), w!(""), list, MUSIC, [110, 88, 394, 300]);
     add(w!("BUTTON"), w!("Fastest microphone mode (may reserve the microphone)"),
-        tab | BS_AUTOCHECKBOX as u32, EXCLUSIVE, [110, 86, 394, 24]);
-    add(w!("STATIC"), w!("Volume"), 0, 0, [16, 126, 90, 22]);
-    add(w!("msctls_trackbar32"), w!("Volume"), tab | TBS_NOTICKS, VOLUME, [104, 120, 340, 30]);
-    add(w!("STATIC"), w!(""), SS_RIGHT_STYLE, VOLUME_TEXT, [448, 126, 56, 22]);
-    add(w!("STATIC"), w!("Level"), 0, 0, [16, 162, 90, 22]);
-    add(w!("msctls_progress32"), w!(""), PBS_SMOOTH, METER, [110, 164, 394, 14]);
-    add(w!("BUTTON"), w!("Start"), tab | BS_DEFPUSHBUTTON as u32, START, [16, 198, 130, 36]);
-    add(w!("BUTTON"), w!("Mute"), tab, MUTE, [156, 198, 100, 36]);
-    add(w!("BUTTON"), w!("Measure delay"), tab, MEASURE, [266, 198, 130, 36]);
-    add(w!("BUTTON"), w!("Refresh"), tab, REFRESH, [406, 198, 98, 36]);
-    add(w!("STATIC"), w!(""), 0, STATUS, [16, 250, 488, 110]);
+        tab | BS_AUTOCHECKBOX as u32, EXCLUSIVE, [110, 122, 394, 24]);
+    add(w!("STATIC"), w!("Mic volume"), 0, 0, [16, 162, 90, 22]);
+    add(w!("msctls_trackbar32"), w!("Mic volume"), tab | TBS_NOTICKS, VOLUME, [104, 156, 340, 30]);
+    add(w!("STATIC"), w!(""), SS_RIGHT_STYLE, VOLUME_TEXT, [448, 162, 56, 22]);
+    add(w!("STATIC"), w!("Total volume"), 0, 0, [16, 198, 90, 22]);
+    add(w!("msctls_trackbar32"), w!("Total volume"), tab | TBS_NOTICKS, TOTAL, [104, 192, 340, 30]);
+    add(w!("STATIC"), w!(""), SS_RIGHT_STYLE, TOTAL_TEXT, [448, 198, 56, 22]);
+    add(w!("STATIC"), w!("Bass"), 0, 0, [16, 234, 40, 22]);
+    add(w!("msctls_trackbar32"), w!("Bass"), tab | TBS_NOTICKS, BASS, [104, 228, 100, 30]);
+    add(w!("STATIC"), w!(""), SS_RIGHT_STYLE, BASS_TEXT, [204, 234, 50, 22]);
+    add(w!("STATIC"), w!("Treble"), 0, 0, [284, 234, 50, 22]);
+    add(w!("msctls_trackbar32"), w!("Treble"), tab | TBS_NOTICKS, TREBLE, [344, 228, 100, 30]);
+    add(w!("STATIC"), w!(""), SS_RIGHT_STYLE, TREBLE_TEXT, [448, 234, 56, 22]);
+    add(w!("STATIC"), w!("Mic level"), 0, 0, [16, 270, 90, 22]);
+    add(w!("msctls_progress32"), w!(""), PBS_SMOOTH, METER, [110, 272, 394, 14]);
+    add(w!("BUTTON"), w!("Start"), tab | BS_DEFPUSHBUTTON as u32, START, [16, 306, 130, 36]);
+    add(w!("BUTTON"), w!("Mute"), tab, MUTE, [156, 306, 100, 36]);
+    add(w!("BUTTON"), w!("Measure delay"), tab, MEASURE, [266, 306, 130, 36]);
+    add(w!("BUTTON"), w!("Refresh"), tab, REFRESH, [406, 306, 98, 36]);
+    add(w!("STATIC"), w!(""), 0, STATUS, [16, 358, 488, 110]);
 
     let saved = load_settings();
     let get = |i: usize| saved.get(i).cloned().unwrap_or_default();
@@ -285,7 +393,16 @@ unsafe fn build(h: HWND) {
     let db = get(2).parse().unwrap_or(-12).clamp(VOL_MIN, 0); // never start louder than 0 dB
     send(h, VOLUME, WM_USER + 5, 1, db as isize); // TBM_SETPOS
     send(h, EXCLUSIVE, BM_SETCHECK, usize::from(get(3) != "0"), 0);
-    refresh(h, Some((get(0), get(1))));
+    refresh(h, Some((get(0), get(1))), Some(get(4)));
+    for (id, line, start, max) in [(BASS, 5, BASS_START, BASS_MAX), (TREBLE, 6, TREBLE_START, TREBLE_MAX)] {
+        send(h, id, WM_USER + 6, 1, ((max << 16) | (TONE_MIN & 0xFFFF)) as isize); // TBM_SETRANGE
+        send(h, id, WM_USER + 21, 0, 2); // TBM_SETPAGESIZE
+        let db: i32 = get(line).parse().unwrap_or(start);
+        send(h, id, WM_USER + 5, 1, db.clamp(TONE_MIN, max) as isize);
+    }
+    send(h, TOTAL, WM_USER + 6, 1, 100 << 16); // TBM_SETRANGE
+    send(h, TOTAL, WM_USER + 21, 0, 5); // TBM_SETPAGESIZE: a click beside the knob is a small step
+    show_total(h);
     SetTimer(Some(h), 1, 100, None);
     update(h);
 }
@@ -296,12 +413,21 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CREATE => build(h),
-            WM_TIMER => update(h),
+            WM_TIMER => {
+                update(h);
+                let ticks = APP.with_borrow_mut(|a| {
+                    a.ticks = a.ticks.wrapping_add(1);
+                    a.ticks
+                });
+                if ticks % 5 == 0 {
+                    show_total(h);
+                }
+            }
+            WM_HSCROLL if lp.0 == item(h, TOTAL).0 as isize => set_total(h),
             WM_HSCROLL => {
-                let g = gain(h);
                 APP.with_borrow(|a| {
                     if let Some(e) = &a.engine {
-                        e.shared.gain.store(g.to_bits(), Relaxed);
+                        apply(h, e);
                     }
                 });
                 update(h);
@@ -310,7 +436,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 START => start_stop(h),
                 MUTE => toggle_mute(h),
                 REFRESH => {
-                    refresh(h, None);
+                    refresh(h, None, None);
                     update(h);
                 }
                 MEASURE => {
@@ -369,7 +495,7 @@ fn main() -> windows::core::Result<()> {
         });
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let dpi = GetDpiForSystem();
-        let mut r = RECT { left: 0, top: 0, right: 520 * dpi as i32 / 96, bottom: 372 * dpi as i32 / 96 };
+        let mut r = RECT { left: 0, top: 0, right: 520 * dpi as i32 / 96, bottom: 480 * dpi as i32 / 96 };
         AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi)?;
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("KaraokeMic"), w!("Karaoke Mic"), style, CW_USEDEFAULT, CW_USEDEFAULT,
